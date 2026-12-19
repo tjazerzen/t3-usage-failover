@@ -344,6 +344,161 @@ class FailoverStrategyTest(unittest.TestCase):
             self.assertEqual(audit.call_count, 1)
             self.assertEqual(audit.call_args.args, ("wake_start_overdue",))
 
+    def test_steered_wake_finishes_after_message_evicted_from_projection(self):
+        running_parent = {**self.parent, "status": "running", "latestRunId": "active-run-9"}
+        w = self.make_worker([running_parent, self.sub1])
+        with patch.object(w, "refresh_accounts"):
+            w.handle_group(w.group_candidates(w.candidates())[0])
+        attempt = next(iter(w.state["pending_wakeups"]))
+
+        # Pass 1: steered message is still inside T3's recent projection window.
+        w.client.thread_projection.return_value = {
+            "runs": [{"id": "active-run-9", "status": "running", "startedAt": self.now - 120,
+                      "providerInstanceId": "antigravity", "modelSelection": {"model": "gemini-4-neon"}}],
+            "messages": [{"id": attempt, "runId": "active-run-9", "createdAt": self.now + 1}],
+        }
+        with patch("failover.audit") as audit:
+            w.observe_wakeups()
+            self.assertEqual(audit.call_args.args, ("wake_started",))
+            self.assertEqual(audit.call_args.kwargs["delivery"], "steered")
+        self.assertEqual(w.state["pending_wakeups"][attempt]["run"], "active-run-9")
+        self.assertEqual(w.state["pending_wakeups"][attempt]["delivery"], "steered")
+
+        # Pass 2: long run evicts the steered message from projection["messages"], run still active.
+        w.now = self.now + 1800
+        w.client.thread_projection.return_value = {
+            "runs": [{"id": "active-run-9", "status": "running", "startedAt": self.now - 120,
+                      "providerInstanceId": "antigravity", "modelSelection": {"model": "gemini-4-neon"}}],
+            "messages": [],
+        }
+        with patch("failover.audit") as audit:
+            w.observe_wakeups()
+            audit.assert_not_called()
+        self.assertIn(attempt, w.state["pending_wakeups"])
+
+        # Pass 3: run completes while messages still omit the steered notice.
+        w.now = self.now + 3600
+        w.by_id["parent-1"] = {**running_parent, "status": "completed", "latestRunId": "later-run-10"}
+        w.client.thread_projection.return_value = {
+            "runs": [{"id": "active-run-9", "status": "completed", "startedAt": self.now - 120,
+                      "completedAt": self.now + 3500, "providerInstanceId": "antigravity"}],
+            "messages": [],
+        }
+        with patch("failover.audit") as audit:
+            w.observe_wakeups()
+            self.assertEqual(audit.call_args.args, ("wake_finished",))
+            self.assertEqual(audit.call_args.kwargs["run"], "active-run-9")
+            self.assertEqual(audit.call_args.kwargs["status"], "completed")
+            self.assertEqual(audit.call_args.kwargs["delivery"], "steered")
+            self.assertTrue(audit.call_args.kwargs["started"])
+            self.assertTrue(audit.call_args.kwargs["superseded"])
+        self.assertEqual(w.state["pending_wakeups"], {})
+
+    def test_steered_notice_captures_run_at_dispatch_before_fast_message_eviction(self):
+        running_parent = {**self.parent, "status": "running", "latestRunId": "active-run-9"}
+        w = self.make_worker([running_parent, self.sub1])
+        dispatched = {}
+
+        def fake_dispatch(cmd):
+            dispatched["attempt"] = cmd["messageId"]
+            return {}
+
+        def initial_projection(_tid):
+            return {
+                "runs": [{"id": "active-run-9", "status": "running", "startedAt": self.now - 60,
+                          "providerInstanceId": "antigravity", "modelSelection": {"model": "gemini-4-neon"}}],
+                "messages": [{"id": dispatched["attempt"], "runId": "active-run-9", "createdAt": self.now}],
+            }
+
+        w.client.dispatch.side_effect = fake_dispatch
+        w.client.thread_projection.side_effect = initial_projection
+        with patch.object(w, "refresh_accounts"):
+            w.handle_group(w.group_candidates(w.candidates())[0])
+        attempt = dispatched["attempt"]
+        self.assertEqual(w.state["pending_wakeups"][attempt]["run"], "active-run-9")
+        self.assertEqual(w.state["pending_wakeups"][attempt]["delivery"], "steered")
+
+        # Before the first observe_wakeups pass, the steered message has already scrolled out of messages.
+        w.now = self.now + 120
+        w.by_id["parent-1"] = {**running_parent, "status": "completed", "latestRunId": "active-run-9"}
+        w.client.thread_projection.side_effect = None
+        w.client.thread_projection.return_value = {
+            "runs": [{"id": "active-run-9", "status": "completed", "startedAt": self.now - 60,
+                      "completedAt": self.now + 90, "providerInstanceId": "antigravity",
+                      "modelSelection": {"model": "gemini-4-neon"}}],
+            "messages": [],
+        }
+        with patch("failover.audit") as audit:
+            w.observe_wakeups()
+            self.assertEqual([c.args[0] for c in audit.call_args_list], ["wake_started", "wake_finished"])
+            self.assertEqual(audit.call_args_list[0].kwargs["delivery"], "steered")
+            self.assertEqual(audit.call_args_list[1].kwargs["status"], "completed")
+        self.assertEqual(w.state["pending_wakeups"], {})
+        self.assertEqual(w.group_candidates(w.candidates()), [])
+
+    def test_started_wake_closes_when_run_evicted_from_projection(self):
+        # 1. Known run evicted while thread is actively running a later run (plus an older pinned run).
+        w = self.make_worker([{**self.parent, "status": "running", "latestRunId": "run-69"}])
+        w.state["pending_wakeups"] = {
+            "attempt-1": {
+                "thread": "parent-1", "from_run": "run-2", "run": "run-2", "delivery": "steered",
+                "kind": "subagent_notice", "provider": "antigravity", "model": "gemini-4-neon",
+                "sent_at": self.now - 3600, "started": True, "started_at": self.now - 3600,
+                "steerable": True, "notified_subagents": [],
+            },
+            # 2. Legacy pre-fix entry (started=True, no saved run) on the same busy thread.
+            "attempt-legacy": {
+                "thread": "parent-1", "from_run": "run-2",
+                "kind": "subagent_notice", "provider": "antigravity", "model": "gemini-4-neon",
+                "sent_at": self.now - 3600, "started": True, "steerable": True, "notified_subagents": [],
+            },
+            # 3. Missing/deleted thread closes cleanly instead of waiting 24h.
+            "attempt-missing": {
+                "thread": "deleted-thread", "from_run": "run-1", "run": "run-1", "delivery": "steered",
+                "kind": "subagent_notice", "provider": "antigravity", "model": "gemini-4-neon",
+                "sent_at": self.now - 600, "started": True, "started_at": self.now - 600,
+                "steerable": True, "notified_subagents": [],
+            },
+        }
+        w.client.thread_projection.return_value = {
+            "runs": [
+                {"id": "old-pinned-run", "status": "completed", "startedAt": self.now - 86400 * 5},
+                {"id": "run-69", "status": "running", "startedAt": self.now - 60},
+            ],
+            "messages": [],
+        }
+        with patch("failover.audit") as audit:
+            w.observe_wakeups()
+        self.assertEqual(w.state["pending_wakeups"], {})
+        by_attempt = {c.kwargs["attempt"]: c.kwargs for c in audit.call_args_list if c.args == ("wake_finished",)}
+        self.assertEqual(set(by_attempt), {"attempt-1", "attempt-legacy", "attempt-missing"})
+        self.assertEqual(by_attempt["attempt-1"]["status"], "unknown")
+        self.assertEqual(by_attempt["attempt-1"]["reason"], "run_evicted_from_projection")
+        self.assertTrue(by_attempt["attempt-1"]["superseded"])
+        self.assertEqual(by_attempt["attempt-legacy"]["reason"], "run_evicted_from_projection")
+        self.assertEqual(by_attempt["attempt-missing"]["reason"], "thread_missing")
+
+        # 4. Do NOT prematurely evict a known started run when only earlier/queued runs appear.
+        w.state["pending_wakeups"] = {
+            "attempt-active": {
+                "thread": "parent-1", "from_run": "run-1", "run": "run-2", "delivery": "new_run",
+                "kind": "main", "provider": "antigravity", "model": "gemini-4-neon",
+                "sent_at": self.now - 300, "started": True, "started_at": self.now - 100,
+                "steerable": False, "notified_subagents": [],
+            },
+        }
+        w.client.thread_projection.return_value = {
+            "runs": [
+                {"id": "run-1", "status": "completed", "startedAt": self.now - 600},
+                {"id": "run-3", "status": "queued"},
+            ],
+            "messages": [],
+        }
+        with patch("failover.audit") as audit:
+            w.observe_wakeups()
+            audit.assert_not_called()
+        self.assertIn("attempt-active", w.state["pending_wakeups"])
+
     def test_failed_dispatch_does_not_leave_pending_wakeup(self):
         w = self.make_worker([self.parent, self.sub1])
         w.client.dispatch.side_effect = T3Error("rejected", code="rpc_rejected")

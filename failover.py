@@ -1231,7 +1231,7 @@ class Pass:
                 sinfo["attempts"].append({**sentry, "at": self.now, "error": True})
             return
 
-        self.state.setdefault("pending_wakeups", {})[attempt] = {
+        pending_item = {
             "thread": pid, "from_run": parent_run_id, "kind": "subagent_notice",
             "provider": parent.get("providerInstanceId"),
             "model": (parent.get("modelSelection") or {}).get("model"),
@@ -1239,6 +1239,8 @@ class Pass:
             "notified_subagents": [{"thread": s["id"], "from_run": s.get("latestRunId")}
                                    for s, *_ in ready_subs],
         }
+        self._capture_initial_run(pid, attempt, pending_item)
+        self.state.setdefault("pending_wakeups", {})[attempt] = pending_item
         self._record_subagent_notifications(pid, attempt, ready_subs)
         self.audit("dispatch_accepted", attempt=attempt, thread=pid, from_run=parent_run_id, command_id=attempt,
                    kind="subagent_notice", subagents=[s["id"] for s, *_ in ready_subs])
@@ -1308,6 +1310,52 @@ class Pass:
             if (sinfo.get("pending_attempt") or {}).get("attempt") == attempt:
                 sinfo.pop("pending_attempt", None)
 
+    def _capture_initial_run(self, tid, attempt, item):
+        """Remember the run a steerable notice attached to before T3's projection window evicts the message."""
+        try:
+            projection = self.client.thread_projection(tid)
+        except T3Error:
+            return
+        if not isinstance(projection, dict):
+            return
+        runs = projection.get("runs") or []
+        run = next((r for r in runs if r.get("userMessageId") == attempt), None)
+        if run is not None:
+            item["run"] = run["id"]
+            item["delivery"] = "new_run"
+            return
+        steered_msg = next((m for m in projection.get("messages") or [] if m.get("id") == attempt), None)
+        if steered_msg and steered_msg.get("runId"):
+            run = next((r for r in runs if r.get("id") == steered_msg["runId"]), None)
+            if run is not None:
+                item["run"] = run["id"]
+                item["delivery"] = "steered"
+                item["run_provider"] = run.get("providerInstanceId")
+                item["run_model"] = (run.get("modelSelection") or {}).get("model")
+                created = parse_time(steered_msg.get("createdAt"))
+                if created is not None:
+                    item["steered_at"] = created
+
+    def _wake_evicted(self, t, runs, item, age):
+        """True when a previously observed wake run is no longer live and has left T3's projection window."""
+        any_live_run = any(r.get("status") in LIVE for r in runs)
+        thread_idle = t.get("status") not in LIVE and not any_live_run
+        known_run = item.get("run")
+        if item.get("started"):
+            if thread_idle:
+                return True
+            if known_run:
+                started_at = item.get("started_at") or item["sent_at"]
+                return any(r.get("id") != known_run and (parse_time(r.get("startedAt")) or 0) > started_at
+                           for r in runs)
+            # Legacy pre-fix pending entry (started=True without a saved run ID):
+            # only treat as evicted once no live run started around dispatch and a newer run has started.
+            cutoff = item["sent_at"] + 60
+            return (any((parse_time(r.get("startedAt")) or 0) > cutoff for r in runs)
+                    and not any(r.get("status") in LIVE and (parse_time(r.get("startedAt")) or 0) <= cutoff
+                                for r in runs))
+        return bool(known_run and item.get("queued") and thread_idle and age >= START_GRACE)
+
     def observe_wakeups(self):
         pending = self.state.get("pending_wakeups") or {}
         for attempt, item in list(pending.items()):
@@ -1319,31 +1367,75 @@ class Pass:
                 del pending[attempt]
                 continue
             t = self.by_id.get(tid)
+            if t is None:
+                if item.get("delivery") == "steered" and item.get("run") and not item.get("started"):
+                    item["started"] = True
+                    self._confirm_subagents_notified(attempt, item)
+                    started_ts = item.get("steered_at") or item["sent_at"]
+                    item["started_at"] = started_ts
+                    self.audit("wake_started", **details, run=item["run"],
+                               provider=item.get("run_provider"), model=item.get("run_model"),
+                               requested_provider=item["provider"], requested_model=item["model"],
+                               delivery="steered",
+                               start_delay_seconds=round(max(0, started_ts - item["sent_at"]), 2))
+                if item.get("started"):
+                    delivery = item.get("delivery") or ("steered" if item.get("steerable") else "new_run")
+                    self.audit("wake_finished", **details, run=item.get("run"), status="unknown",
+                               failure_class=None, started=True, delivery=delivery,
+                               completed_at=None, superseded=None, reason="thread_missing")
+                    del pending[attempt]
+                elif age >= START_GRACE and not item.get("queued") and not item.get("overdue"):
+                    self.audit("wake_start_overdue", **details, run=item.get("run"),
+                               observed_thread_status=None, observed_run_status=None)
+                    item["overdue"] = True
+                continue
+            runs = None
             run = None
-            steered = False
+            steered = item.get("delivery") == "steered"
             steered_msg = None
-            if t and (item.get("steerable") or t.get("latestRunId") != item["from_run"]):
+            if (item.get("steerable") or item.get("run") or item.get("started")
+                    or t.get("latestRunId") != item["from_run"]):
                 try:
                     projection = self.client.thread_projection(tid)
                 except T3Error as error:
                     self.audit("observation_read_error", **details, **error_context(error))
                     continue
                 runs = projection.get("runs") or []
-                run = next((r for r in runs if r.get("userMessageId") == attempt), None)
+                if item.get("run"):
+                    run = next((r for r in runs if r.get("id") == item["run"]), None)
+                if run is None:
+                    run = next((r for r in runs if r.get("userMessageId") == attempt), None)
+                    if run is not None:
+                        steered = False
                 if run is None and item.get("steerable"):
                     steered_msg = next((m for m in projection.get("messages") or [] if m.get("id") == attempt), None)
                     if steered_msg and steered_msg.get("runId"):
                         run = next((r for r in runs if r.get("id") == steered_msg["runId"]), None)
-                        steered = run is not None
+                        if run is not None:
+                            steered = True
+                if run is not None:
+                    item["run"] = run["id"]
+                    item["delivery"] = "steered" if steered else "new_run"
+                    if steered and steered_msg and "steered_at" not in item:
+                        created = parse_time(steered_msg.get("createdAt"))
+                        if created is not None:
+                            item["steered_at"] = created
             if run and run.get("status") == "queued":
                 item["queued"] = True
-            if run and (steered or run.get("startedAt")) and not item.get("started"):
+            if ((run and (steered or run.get("startedAt")))
+                    or (run is None and item.get("delivery") == "steered" and item.get("run"))) and not item.get("started"):
                 item["started"] = True
                 self._confirm_subagents_notified(attempt, item)
-                started_ts = (parse_time(steered_msg.get("createdAt")) if steered and steered_msg
-                              else parse_time(run.get("startedAt"))) or self.now
-                self.audit("wake_started", **details, run=run["id"], provider=run.get("providerInstanceId"),
-                           model=(run.get("modelSelection") or {}).get("model"),
+                if steered:
+                    started_ts = (parse_time(steered_msg.get("createdAt")) if steered_msg
+                                  else item.get("steered_at")) or item["sent_at"]
+                else:
+                    started_ts = (parse_time(run.get("startedAt")) if run else None) or self.now
+                item["started_at"] = started_ts
+                self.audit("wake_started", **details,
+                           run=run["id"] if run else item["run"],
+                           provider=run.get("providerInstanceId") if run else item.get("run_provider"),
+                           model=(run.get("modelSelection") or {}).get("model") if run else item.get("run_model"),
                            requested_provider=item["provider"], requested_model=item["model"],
                            delivery="steered" if steered else "new_run",
                            start_delay_seconds=round(max(0, started_ts - item["sent_at"]), 2))
@@ -1356,6 +1448,23 @@ class Pass:
                            delivery="steered" if steered else "new_run",
                            completed_at=parse_time(run.get("completedAt")),
                            superseded=t.get("latestRunId") != run["id"])
+                del pending[attempt]
+            elif run is None and runs is not None and self._wake_evicted(t, runs, item, age):
+                known_run = item.get("run")
+                delivery = item.get("delivery") or ("steered" if item.get("steerable") else "new_run")
+                exact_from_thread = bool(known_run and t.get("latestRunId") == known_run and t.get("status") not in LIVE)
+                if not item.get("started"):
+                    self._confirm_subagents_notified(attempt, item)
+                self.audit("wake_finished", **details, run=known_run,
+                           status=t.get("status") if exact_from_thread else "unknown",
+                           failure_class=t.get("lastErrorClass") if exact_from_thread else None,
+                           started=item.get("started", False),
+                           delivery=delivery,
+                           completed_at=parse_time(t.get("latestRunCompletedAt")) if exact_from_thread else None,
+                           superseded=False if exact_from_thread else (
+                               t.get("latestRunId") != known_run if known_run else True),
+                           observed_thread_status=t.get("status"),
+                           reason="run_evicted_from_projection")
                 del pending[attempt]
             elif age >= START_GRACE and not item.get("started") and not item.get("queued") and not item.get("overdue"):
                 self.audit("wake_start_overdue", **details, run=run["id"] if run else None,
