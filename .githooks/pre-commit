@@ -1,0 +1,72 @@
+#!/usr/bin/env sh
+# Local pre-commit secret scan using gitleaks (no pip / pre-commit framework required).
+# Install in a fresh clone:
+#   cp .githooks/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
+# Or point git at the tracked hooks directory:
+#   git config core.hooksPath .githooks
+
+set -eu
+
+find_gitleaks() {
+    if command -v gitleaks >/dev/null 2>&1; then
+        command -v gitleaks
+        return 0
+    fi
+    if [ -x "$HOME/.local/bin/gitleaks" ]; then
+        printf '%s\n' "$HOME/.local/bin/gitleaks"
+        return 0
+    fi
+    return 1
+}
+
+if ! GITLEAKS="$(find_gitleaks)"; then
+    cat >&2 <<'EOF'
+pre-commit: gitleaks not found in PATH or ~/.local/bin/gitleaks.
+Install a prebuilt binary from https://github.com/gitleaks/gitleaks/releases
+into ~/.local/bin/gitleaks (or via your package manager) before committing.
+EOF
+    exit 1
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+CONFIG="$REPO_ROOT/.gitleaks.toml"
+
+run_scan() {
+    if "$GITLEAKS" protect --help >/dev/null 2>&1; then
+        if [ -f "$CONFIG" ]; then
+            "$GITLEAKS" protect --staged --no-banner --redact --verbose --config "$CONFIG"
+        else
+            "$GITLEAKS" protect --staged --no-banner --redact --verbose
+        fi
+    elif "$GITLEAKS" git --help >/dev/null 2>&1; then
+        if [ -f "$CONFIG" ]; then
+            "$GITLEAKS" git --staged --no-banner --redact --verbose --config "$CONFIG"
+        else
+            "$GITLEAKS" git --staged --no-banner --redact --verbose
+        fi
+    elif "$GITLEAKS" detect --help 2>&1 | grep -q -- '--pipe'; then
+        if [ -f "$CONFIG" ]; then
+            git diff --cached -U0 | "$GITLEAKS" detect --pipe --no-banner --redact --verbose --config "$CONFIG"
+        else
+            git diff --cached -U0 | "$GITLEAKS" detect --pipe --no-banner --redact --verbose
+        fi
+    else
+        if [ -f "$CONFIG" ]; then
+            "$GITLEAKS" detect --source "$REPO_ROOT" --no-banner --redact --verbose --config "$CONFIG"
+        else
+            "$GITLEAKS" detect --source "$REPO_ROOT" --no-banner --redact --verbose
+        fi
+    fi
+}
+
+status=0
+run_scan || status=$?
+if [ "$status" -ne 0 ]; then
+    cat >&2 <<'EOF'
+
+pre-commit: commit blocked — gitleaks found a potential secret in staged changes.
+Remove the secret before committing. If the match is a clearly synthetic test
+fixture, add a narrow commented allowlist entry in .gitleaks.toml.
+EOF
+    exit "$status"
+fi

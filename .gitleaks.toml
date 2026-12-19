@@ -1,0 +1,94 @@
+title = "t3-usage-failover secret scanning configuration"
+minVersion = "8.20.0"
+
+# Extend Gitleaks' built-in ruleset (which already covers GitHub, OpenAI,
+# Anthropic, AWS, JWT, private keys, generic API keys, and ~170 other patterns)
+# with stricter project-specific rules for tokens handled by this repo and its
+# local environment.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "github-token-strict"
+description = "GitHub personal access, OAuth, user-to-server, server-to-server, or refresh token"
+regex = '''\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b'''
+entropy = 3.0
+keywords = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+
+[[rules]]
+id = "github-fine-grained-pat-strict"
+description = "GitHub fine-grained personal access token"
+regex = '''\bgithub_pat_[A-Za-z0-9_]{30,}\b'''
+entropy = 3.0
+keywords = ["github_pat_"]
+
+[[rules]]
+id = "openai-api-key-strict"
+description = "OpenAI API key (project, service account, admin, or legacy sk- token)"
+regex = '''\bsk-(?:(?:proj|svcacct|admin|none)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{32,})\b'''
+entropy = 3.5
+keywords = ["sk-"]
+
+[[rules]]
+id = "anthropic-token-strict"
+description = "Anthropic API key or Claude OAuth/session token"
+regex = '''\bsk-ant-[a-z0-9-]{2,16}-[A-Za-z0-9_-]{20,}\b'''
+entropy = 3.2
+keywords = ["sk-ant-"]
+
+[[rules]]
+id = "aws-access-key-id-strict"
+description = "AWS access key ID"
+regex = '''\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b'''
+entropy = 2.8
+keywords = ["AKIA", "ASIA", "ABIA", "ACCA"]
+
+[[rules]]
+id = "jwt-strict"
+description = "JSON Web Token (compact JWS)"
+regex = '''\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b'''
+entropy = 3.5
+keywords = ["eyJ"]
+
+[[rules]]
+id = "private-key-header-strict"
+description = "PEM-encoded private key header (catches truncated or single-line keys too)"
+regex = '''-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----'''
+keywords = ["PRIVATE KEY-----"]
+
+[[rules]]
+id = "generic-bearer-token"
+description = "High-entropy Bearer token (e.g. T3 Code session token or OAuth access token)"
+regex = '''(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{20,})\b'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["bearer"]
+
+[[rules]]
+id = "t3-ws-ticket"
+description = "T3 Code WebSocket RPC authentication ticket"
+regex = '''(?i)\bwsTicket=([A-Za-z0-9._~+/=-]{20,})\b'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["wsticket"]
+
+# Allowlists for clearly synthetic test fixtures ONLY.
+# Intentionally omits file-level `paths` in global allowlists because Gitleaks
+# dir/--no-git mode skips any file matching a global allowlist path before
+# scanning it. Anchoring on `regexTarget = "secret"` ensures only the exact
+# synthetic value is allowed, and any real secret added to test_*.py is caught.
+
+[[allowlists]]
+description = "Synthetic placeholder UUID command ID fixture in test_t3trace.py"
+regexTarget = "secret"
+regexes = [
+  '''^12345678-1234-1234-1234-123456789abc$''',
+  '''^t3-usage-failover:12345678-1234-1234-1234-123456789abc:switch$''',
+]
+
+[[allowlists]]
+description = "Synthetic placeholder token 'unused' passed to T3Client in test_failover.py"
+regexTarget = "secret"
+regexes = [
+  '''^unused$''',
+]

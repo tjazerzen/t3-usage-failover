@@ -1,0 +1,26 @@
+[Unit]
+Description=T3 usage failover: continue T3 Code threads on another account/provider when usage runs out
+After=default.target t3code.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/code/t3-usage-failover
+Environment=PYTHONUNBUFFERED=1
+# claude-account / codex-account and t3 live in ~/.local/bin
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/code/t3-usage-failover/failover.py run
+SyslogIdentifier=t3-usage-failover
+Restart=always
+RestartSec=10
+UMask=0077
+TasksMax=64
+MemoryMax=512M
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=default.target

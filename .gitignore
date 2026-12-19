@@ -1,0 +1,32 @@
+# Secrets and local state: never commit
+token
+*.token
+state.json
+.env
+.env.*
+recovery.jsonl
+recovery.jsonl.*
+server.trace.ndjson*
+credentials.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Logs
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editor / OS scratch
+.DS_Store
+*.swp
+*.swo
