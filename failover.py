@@ -1596,7 +1596,7 @@ def show_status(state, baseline=None):
 
 # ---------------------------------------------------------------------------- main
 
-def main():
+def main(argv=None):
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         sys.exit("t3-usage-failover runs as a user service and refuses to run as root.")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1604,45 +1604,55 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--baseline-hours", type=float)
     ap.add_argument("--hours", type=float, default=13, help="Lookback for the audit command")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.command == "audit":
         return show_audit(args.hours)
     baseline = time.time() - args.baseline_hours * 3600 if args.baseline_hours is not None else None
 
-    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock = open(os.open(STATE_DIR / "lock", os.O_WRONLY | os.O_CREAT, 0o600), "w")
-    if args.command != "status":
+    read_only = args.command == "status" or args.dry_run
+    lock = None
+    if not read_only:
+        STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = open(os.open(STATE_DIR / "lock", os.O_WRONLY | os.O_CREAT, 0o600), "w")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
+            lock.close()
             sys.exit("Another t3-usage-failover is already running.")
 
-    state = load_state()
-    if args.command == "status":
-        return show_status(state, baseline)
-    if not args.dry_run:
-        configure_audit()
-    if args.command == "once":
-        Pass(state, args.dry_run, baseline).run()
-        return save_state(state)
-
-    log(f"Started: checking T3 every {INTERVAL}s{' (dry run)' if args.dry_run else ''}; failures since "
-        f"{fmt_time(baseline or state['baseline'])} count.")
-    if not args.dry_run:
-        audit("service_started", interval=INTERVAL, baseline=baseline or state["baseline"],
-              watchdog_pid=os.getpid(), watchdog_revision=watchdog_revision(), **t3_runtime_context())
-    save_state(state)
-    while True:
-        try:
+    try:
+        state = load_state()
+        if args.command == "status":
+            return show_status(state, baseline)
+        if not args.dry_run:
+            configure_audit()
+        if args.command == "once":
             Pass(state, args.dry_run, baseline).run()
-        except Exception as error:  # keep watching even if one pass hits a bug
-            log(f"Pass {type(error).__name__}; see the structured audit for context.")
-        try:
+            if not args.dry_run:
+                save_state(state)
+            return
+
+        log(f"Started: checking T3 every {INTERVAL}s{' (dry run)' if args.dry_run else ''}; failures since "
+            f"{fmt_time(baseline or state['baseline'])} count.")
+        if not args.dry_run:
+            audit("service_started", interval=INTERVAL, baseline=baseline or state["baseline"],
+                  watchdog_pid=os.getpid(), watchdog_revision=watchdog_revision(), **t3_runtime_context())
             save_state(state)
-        except Exception as error:
-            audit("state_write_failed", **error_context(error))
-            raise
-        time.sleep(INTERVAL)
+        while True:
+            try:
+                Pass(state, args.dry_run, baseline).run()
+            except Exception as error:  # keep watching even if one pass hits a bug
+                log(f"Pass {type(error).__name__}; see the structured audit for context.")
+            if not args.dry_run:
+                try:
+                    save_state(state)
+                except Exception as error:
+                    audit("state_write_failed", **error_context(error))
+                    raise
+            time.sleep(INTERVAL)
+    finally:
+        if lock is not None:
+            lock.close()
 
 
 if __name__ == "__main__":

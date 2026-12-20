@@ -1,7 +1,12 @@
+import fcntl
+import json
+from pathlib import Path
+import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
 
+import failover
 from failover import (
     INTERVAL, Pass, SESSION_BUSY_ERROR, T3Error,
     format_main_wake_message, format_subagent_notice_message, t3_runtime_context,
@@ -600,3 +605,100 @@ class RecoveryDiagnosticsTest(unittest.TestCase):
         self.assertEqual(context["server_version"], "0.1.11")
         self.assertEqual(context["installed_version"], "0.1.12")
         self.assertNotIn("ignore", context.values())
+
+
+class CliDryRunTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state_dir = Path(self.tmp.name)
+        self.state_file = self.state_dir / "state.json"
+        self.initial_state = {"baseline": 12345.0, "marks": [], "threads": {}, "history": [],
+                              "codex_effective": None, "last_switch": {}}
+        self.state_file.write_text(json.dumps(self.initial_state))
+
+    def _hold_lock(self):
+        lock = (self.state_dir / "lock").open("w")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(lock.close)
+        return lock
+
+    def test_dry_run_once_runs_while_locked_and_does_not_save_state(self):
+        self._hold_lock()
+        seen = {}
+
+        class FakePass:
+            def __init__(self, state, dry_run=False, baseline=None):
+                seen["dry_run"] = dry_run
+                seen["state"] = state
+
+            def run(self):
+                seen["state"]["history"].append({"event": "synthetic", "dry_run": True})
+                seen["ran"] = True
+
+        with patch.object(failover, "STATE_DIR", self.state_dir), \
+                patch.object(failover, "STATE_FILE", self.state_file), \
+                patch.object(failover, "Pass", FakePass), \
+                patch.object(failover, "configure_audit") as cfg_audit:
+            failover.main(["once", "--dry-run"])
+
+        self.assertTrue(seen.get("ran"))
+        self.assertTrue(seen.get("dry_run"))
+        cfg_audit.assert_not_called()
+        self.assertEqual(json.loads(self.state_file.read_text()), self.initial_state)
+
+    def test_dry_run_loop_runs_while_locked_without_writing_state_or_audit(self):
+        self._hold_lock()
+        runs = []
+
+        class FakePass:
+            def __init__(self, state, dry_run=False, baseline=None):
+                self.state = state
+                self.dry_run = dry_run
+
+            def run(self):
+                runs.append(self.dry_run)
+                self.state["history"].append({"event": "synthetic", "dry_run": True})
+
+        with patch.object(failover, "STATE_DIR", self.state_dir), \
+                patch.object(failover, "STATE_FILE", self.state_file), \
+                patch.object(failover, "Pass", FakePass), \
+                patch.object(failover, "configure_audit") as cfg_audit, \
+                patch.object(failover, "audit") as audit, \
+                patch.object(failover, "log"), \
+                patch.object(failover.time, "sleep", side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                failover.main(["run", "--dry-run"])
+
+        self.assertEqual(runs, [True])
+        cfg_audit.assert_not_called()
+        audit.assert_not_called()
+        self.assertEqual(json.loads(self.state_file.read_text()), self.initial_state)
+
+    def test_live_once_still_takes_lock_and_saves_state(self):
+        lock = self._hold_lock()
+        with patch.object(failover, "STATE_DIR", self.state_dir), \
+                patch.object(failover, "STATE_FILE", self.state_file):
+            with self.assertRaises(SystemExit) as ctx:
+                failover.main(["once"])
+        self.assertIn("already running", str(ctx.exception))
+
+        lock.close()
+
+        class FakePass:
+            def __init__(self, state, dry_run=False, baseline=None):
+                self.state = state
+                self.dry_run = dry_run
+
+            def run(self):
+                self.state["history"].append({"event": "live_test"})
+
+        with patch.object(failover, "STATE_DIR", self.state_dir), \
+                patch.object(failover, "STATE_FILE", self.state_file), \
+                patch.object(failover, "Pass", FakePass), \
+                patch.object(failover, "configure_audit") as cfg_audit:
+            failover.main(["once"])
+
+        cfg_audit.assert_called_once()
+        saved = json.loads(self.state_file.read_text())
+        self.assertEqual(saved["history"], [{"event": "live_test"}])
