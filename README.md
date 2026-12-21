@@ -10,9 +10,10 @@ left.
 
 Every 2 minutes, this job checks T3 for usage-limited threads. For a failed top-level
 thread, it switches to another account of the same provider or to the matching model on
-another provider (keeping the same reasoning effort) and tells the thread to continue. For
-a failed direct delegated subagent, it sends a batched notice to the parent thread with the
-subagent ID and a suggested replacement model.
+another provider (keeping the same reasoning effort) and tells the thread to continue.
+Delegated subagents are never messaged or escalated to their parent (T3 already delivers
+subagent failure wakes directly); if a recent subagent failure's provider has another
+saved account with room, the job only switches the machine-wide login silently.
 
 It runs as a single Linux `systemd` user unit using only the Python standard library, with
 no external notifications. It is meant for setups running unattended T3 Code threads across
@@ -59,10 +60,10 @@ option that has room:
 3. Wait if nothing has at least 10% left, and check again on the next 2-minute pass.
 
 For a failed main thread, the wake message says `Continue where you left off.` (plus one
-sentence naming the new model when the provider changed). It also tells the thread to check
-for usage-limited subagents, or lists any direct subagents that failed during the same
-2-minute window along with their recommended replacements. Once the main thread resumes, it
-is no longer `failed`, so T3's own auto-resume does not fire for it.
+sentence naming the new model when the provider changed), adds a 1-line live provider
+headroom summary (without account names), and instructs the thread to check whether any
+subagents stopped due to a usage limit. Once the main thread resumes, it is no longer
+`failed`, so T3's own auto-resume does not fire for it.
 
 ### Usage readings
 
@@ -91,30 +92,21 @@ after the failure.
   count as an attempt.
 - A provider's login is switched at most once every 20 minutes, counting switches made on
   T3's Subscriptions page, so two threads cannot flip logins back and forth.
-- Each pass dispatches at most 4 main-thread actions, bundling any failed direct subagents
-  under each parent. Main-thread recoveries run before subagent-only notices, and an error
-  in one group does not stop the others.
+- Each pass dispatches at most 4 main-thread wakes, and an error in one thread does not
+  stop the others.
 - When T3 is about to auto-resume a thread itself (auto-resume enabled, reset within
   3 minutes), the job stays out of the way.
 
 ### Subagents
 
-When a direct (1-layer-deep) subagent created with T3's `delegate_task` hits a usage limit,
-the job notifies its parent main thread and leaves the subagent thread alone. Failed direct
-subagents are grouped by parent within each 2-minute pass so multiple failures arrive in a
-single message.
+T3 already delivers subagent failure wakes directly to the parent thread, so this job
+never messages or wakes a delegated subagent or its parent.
 
-If the parent main thread also failed with `usage_limit` in the same pass, the parent is
-recovered first and the failed subagent list goes into that wake message. If the parent is
-healthy (idle, completed, or running), the job sends one batched notice using
-`deliveryIntent: "auto"`. That wakes an idle parent or steers an active turn without
-aborting it, and tells the parent not to drop its current step. Once that wake starts or
-the steered message lands on the active run, each `(subagent_id, failed_run_id)` pair is
-marked notified so it is not repeated while the old subagent stays `failed`.
-
-Subagents deeper than 1 layer (`depth >= 2`) are skipped, as are subagents whose parent is
-archived, manually settled, snoozed, awaiting input, cancelled, interrupted, or failed for
-a non-usage reason.
+The only action a recent (within 30 minutes) usage-limited subagent can trigger is a
+silent machine-wide login switch when another saved account of that same provider (Claude
+or Codex) still has room — honoring the 20-minute switch cooldown, Codex idle checks, and
+skipping subagents whose parent/ancestor thread is archived or manually settled. That
+restores capacity for subsequent turns and subagents without interrupting running parents.
 
 ### What it leaves alone
 
@@ -130,10 +122,8 @@ a non-usage reason.
 
 ### Known gaps
 
-If an orchestrator replaces a failed subagent before the next 2-minute pass, the job may
-still send one idempotent notice telling the parent to act only if it has not already
-handled it. Also, if T3's Codex server was already running when the job first observed it,
-the job assumes that server holds the current live Codex login.
+If T3's Codex server was already running when the job first observed it, the job assumes
+that server holds the current live Codex login.
 
 ## Install
 
@@ -218,9 +208,9 @@ journalctl --user -u t3-usage-failover --since '25 hours ago' --no-pager
 
 Each recovery records the failed thread and run ID, the target account and model, the usage
 readings behind the decision (`target_reading_at`, headroom, reading age), and any switch
-guards (`waiting_for_capacity`, `waiting_for_codex_idle`). `subagent_notified` links a
-failed subagent to the parent dispatch that reported it, and `wake_started` /
-`wake_finished` confirm what followed. If something looks wrong,
+guards (`waiting_for_capacity`, `waiting_for_codex_idle`). `subagent_account_switched`
+records a silent login switch triggered by a subagent usage limit, and `wake_started` /
+`wake_finished` confirm what followed a main-thread wake. If something looks wrong,
 `python3 failover.py once --dry-run` shows what the next pass would do without acting.
 
 When sharing output anywhere public (issues, discussions, screenshots), redact account

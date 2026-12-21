@@ -160,42 +160,34 @@ def make_pass(threads, state=None):
     return p
 
 
-class SubagentHold(unittest.TestCase):
-    FAILED = usage.parse_time("2027-01-15T08:00:00Z")
-
-    def threads(self, parent=None, sibling=None, grandparent=False):
-        parent_t = {"id": "p", "status": "idle", "latestRunStartedAt": "2027-01-15T07:00:00Z", **(parent or {})}
-        if grandparent:
+class ParentInactiveReason(unittest.TestCase):
+    def threads(self, parent=None, grandparent=None):
+        parent_t = {"id": "p", "status": "idle", **(parent or {})}
+        out = [parent_t]
+        if grandparent is not None:
+            gp = {"id": "gp", "status": "idle", **grandparent}
             parent_t["lineage"] = {"parentThreadId": "gp", "relationshipToParent": "subagent"}
+            out.insert(0, gp)
         child = {"id": "c", "lineage": {"parentThreadId": "p", "relationshipToParent": "subagent"}}
-        out = [parent_t, child]
-        if grandparent:
-            out.insert(0, {"id": "gp", "status": "idle"})
-        if sibling:
-            out.append({"id": "s", "title": "retry", "lineage": {"parentThreadId": "p"}, "createdAt": sibling})
-        return out
+        out.append(child)
+        return {t["id"]: t for t in out}
 
-    def hold(self, now_offset=60, **kw):
-        p = make_pass(self.threads(**kw))
-        p.now = self.FAILED + now_offset
-        return p.subagent_hold(p.by_id["c"], self.FAILED)
+    def test_active_parents_allow_silent_login_switch(self):
+        for parent in ({}, {"status": "running"}, {"status": "failed"}, {"settledOverride": "settled",
+                       "settledAt": "2027-01-15T08:00:01Z", "latestRunCompletedAt": "2027-01-15T08:00:00Z"}):
+            by_id = self.threads(parent=parent)
+            self.assertIsNone(failover.parent_inactive_reason(by_id["c"], by_id), parent)
 
-    def test_escalate_when_parent_is_idle_or_running(self):
-        self.assertIsNone(self.hold())
-        self.assertIsNone(self.hold(parent={"status": "running", "latestRunStartedAt": "2027-01-15T08:00:10Z"}))
-        self.assertIsNone(self.hold(sibling="2027-01-15T08:00:30Z"))
-
-    def test_skip_when_parent_ineligible_or_nested(self):
+    def test_archived_or_settled_ancestors_skip_silent_login_switch(self):
         for kw in (
             {"parent": {"archivedAt": "2027-01-15T08:01:00Z"}},
+            {"parent": {"deletedAt": "2027-01-15T08:01:00Z"}},
             {"parent": {"settledOverride": "settled"}},
-            {"parent": {"pendingRuntimeRequest": {"id": "req"}}},
-            {"parent": {"snoozedUntil": "2027-01-15T12:00:00Z"}},
-            {"parent": {"status": "failed"}},
-            {"parent": {"status": "cancelled"}},
-            {"grandparent": True},
+            {"grandparent": {"archivedAt": "2027-01-15T08:01:00Z"}},
+            {"grandparent": {"settledOverride": "settled"}},
         ):
-            self.assertEqual(self.hold(**kw)[0], "skip", kw)
+            by_id = self.threads(**kw)
+            self.assertIsNotNone(failover.parent_inactive_reason(by_id["c"], by_id), kw)
 
 
 class CodexBusy(unittest.TestCase):
